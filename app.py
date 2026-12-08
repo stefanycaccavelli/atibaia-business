@@ -291,6 +291,8 @@ def avaliar(imovel, regras):
         else:
             alvo=privado if 'piscina' in valor else cab+' '+privado
             bate=bool(re.search(valor,alvo))
+            if 'quarto' in valor and 'dormitorio' in valor:
+                bate=bate or (imovel.get('quartos') or 0)>0 or (imovel.get('suites') or 0)>0
             if 'terrea' in valor and re.search(r'\bsobrado\b|\b(?:dois|2) pavimentos\b',titulo+' '+privado):
                 bate=False
                 excluido=True
@@ -303,14 +305,129 @@ def avaliar(imovel, regras):
 
 
 import json
+import math
+from datetime import datetime
+from zoneinfo import ZoneInfo
 from pathlib import Path
 from urllib.parse import quote
+from urllib.robotparser import RobotFileParser
+import requests
+from bs4 import BeautifulSoup
+from defusedxml import ElementTree as ET
+
+
+def foto_segura(url):
+    if not isinstance(url,str): return ''
+    u=urlsplit(url.strip())
+    host=u.hostname or ''
+    if u.scheme=='https' and not u.username and not u.password and (host in ('imoveisatibaiasp.com','www.imoveisatibaiasp.com','cdn-imobibrasil.com.br') or host.endswith('.cdn-imobibrasil.com.br')):
+        return u.geturl()
+    return ''
+
+
+def numero_xml(s):
+    s=s.strip()
+    if not s: return None
+    try:
+        v=numero(s) if ',' in s else float(s)
+        return v if math.isfinite(v) and v>=0 else None
+    except ValueError: return None
+
+
+def ler_xml(conteudo):
+    raiz=ET.fromstring(conteudo)
+    if raiz.tag!='imobibrasil': raise ValueError('Formato XML diferente do padrão ImobiBrasil.')
+    dados=[]; vistos=set(); datas=[]
+    for item in raiz.findall('imovel'):
+        def campo(n): return (item.findtext(n) or '').strip()
+        # Somente imóveis expressamente disponíveis no feed escolhido para publicação.
+        if normal(campo('imovel_situacao')) not in ('disponivel','ativo'): continue
+        url=link_local(SITE,campo('url'))
+        if not url or not re.match(r'/imovel/\d+(?:/|$)',urlsplit(url).path): continue
+        chave=urlsplit(url).path.split('/')[2]
+        if chave in vistos: continue
+        tipo=campo('tipoimovel'); subtipo=campo('subtipoimovel'); transacao=campo('transacao')
+        if not tipo or not transacao: continue
+        vistos.add(chave)
+        bairro=campo('endereco_bairro'); cond=campo('endereco_nome_condominio')
+        titulo=f'{tipo} {subtipo} para {transacao}, {campo("endereco_cidade")} / {campo("endereco_estado")}'.strip()
+        if subtipo and normal(subtipo).startswith(normal(tipo)): titulo=f'{subtipo} para {transacao}, {campo("endereco_cidade")} / {campo("endereco_estado")}'
+        if normal(campo('em_condominio'))=='sim' and 'condominio' not in normal(titulo): titulo=f'{tipo} em Condomínio ({subtipo}) para {transacao}, {campo("endereco_cidade")} / {campo("endereco_estado")}'
+        desc=BeautifulSoup(campo('descricao'),'html.parser').get_text('\n',strip=True)
+        caracteristicas='\n'.join(BeautifulSoup(x.text or '','html.parser').get_text(' ',strip=True) for x in item.findall('caracteristicas/caracteristica'))
+        financ=normal(campo('aceitafinanciamento'))
+        texto='\n'.join([titulo, 'Bairro: '+bairro, 'Condomínio: '+cond, 'Em condomínio: '+campo('em_condominio'), 'Descrição do Imóvel',desc,caracteristicas, 'Aceita financiamento' if financ=='sim' else 'Não aceita financiamento' if financ=='nao' else ''])
+        fotos=item.findall('fotos/foto')
+        fotos=sorted(fotos,key=lambda x: (normal((x.findtext('foto_principal') or '').strip())!='sim',numero_xml(x.findtext('foto_ordem') or '') or 9999))
+        foto=next((u for f in fotos if (u:=foto_segura((f.findtext('foto_url') or '').strip()))),'')
+        # Não importar proprietário, corretor, telefone, e-mail, número da casa ou endereço privado.
+        dados.append(dict(url=url,titulo=titulo,ref=campo('ref') or '—',bairro=bairro or cond or 'Não informado',texto=texto,foto=foto,preco=numero_xml(campo('valor')) or None,area=numero_xml(campo('area_construida')) or numero_xml(campo('area_privativa')) or None,terreno=numero_xml(campo('area_terreno')) or None,quartos=numero_xml(campo('dormitorios')),suites=numero_xml(campo('suites'))))
+        if campo('data'): datas.append(campo('data'))
+    if not dados and raiz.findall('imovel') and not any(normal((i.findtext('imovel_situacao') or '').strip()) in ('vendido','alugado','indisponivel','inativo','reservado') for i in raiz.findall('imovel')):
+        raise ValueError('Nenhum anúncio reconhecido; confira o formato e o domínio do XML.')
+    return dados,{'data':datas[0] if datas else 'não informada','consulta':datetime.now(ZoneInfo('America/Sao_Paulo')).strftime('%d/%m/%Y %H:%M'),'fonte':'XML ImobiBrasil'}
+
+
+def extrair_foto(html,url):
+    soup=BeautifulSoup(html,'html.parser')
+    # O catálogo apresenta fotos identificadas como "... - foto 1".
+    for img in soup.find_all('img'):
+        if not re.search(r'\bfoto\s*1\b',normal(str(img.get('alt','')))): continue
+        for attr in ('data-src','data-lazy','data-original','src'):
+            v=img.get(attr)
+            if v and (u:=foto_segura(urljoin(url,v))): return u
+        for a in img.parents:
+            if a.name=='a':
+                u=foto_segura(urljoin(url,a.get('href','')))
+                if u: return u
+                break
+    # Não escolher logo ou foto de imóvel relacionado por aproximação.
+    return ''
+
+
 import streamlit as st
+
+@st.cache_data(ttl=3600,show_spinner=False)
+def consultar_xml(url):
+    if urlsplit(url).scheme!='https': raise ValueError('Use uma URL HTTPS.')
+    # URL configurada pelo administrador em Secrets, nunca pelo visitante.
+    with requests.get(url,timeout=(5,20),stream=True,allow_redirects=False) as r:
+        if r.status_code!=200: raise ValueError('Feed indisponível.')
+        partes=[]; total=0
+        for bloco in r.iter_content(chunk_size=65536):
+            total+=len(bloco)
+            if total>25*1024*1024: raise ValueError('Feed excede o limite de leitura.')
+            partes.append(bloco)
+    return ler_xml(b''.join(partes))
+
+
+AGENTE='AtibaiaBusinessBusca/2.1'
+@st.cache_data(ttl=3600,show_spinner=False)
+def regras_robots():
+    try:
+        r=requests.get(SITE+'/robots.txt',headers={'User-Agent':AGENTE},timeout=5,allow_redirects=False)
+        if r.status_code==404: return ''
+        if r.status_code==200: return r.text
+    except requests.RequestException: pass
+    return None
+
+@st.cache_data(ttl=86400,show_spinner=False,max_entries=2000)
+def foto_publica(url):
+    if not link_local(SITE,url): return ''
+    robots=regras_robots()
+    if robots is None: return ''
+    rp=RobotFileParser(); rp.parse(robots.splitlines())
+    if not rp.can_fetch(AGENTE,url): return ''
+    try:
+        r=requests.get(url,headers={'User-Agent':AGENTE},timeout=5,allow_redirects=False)
+        if r.status_code==200: return extrair_foto(r.content,url)
+    except requests.RequestException: pass
+    return ''
 
 st.set_page_config(page_title="Busca Rápida | Atibaia Business", page_icon="🏡", layout="centered")
 st.markdown("""<style>
 .stApp {background:#F3F0EA;color:#20201F;}
-.block-container {max-width:780px;padding-top:2rem;}
+.block-container {max-width:780px;padding-top:4rem;}
 .brand {background:#20201F;color:#D9BE92;padding:1.5rem;border-radius:14px;text-align:center;}
 .brand h1 {color:#D9BE92;font-size:clamp(1.5rem,5vw,2.4rem);margin:0;padding:0;}
 .brand p {color:#fff;margin:.4rem 0;}
@@ -319,6 +436,7 @@ st.markdown("""<style>
 .stButton button,.stFormSubmitButton button {background:#20201F;color:white;border:1px solid #20201F;}
 .stTextArea textarea {background:#fff;color:#20201F;}
 </style><div class="brand"><h1>ATIBAIA BUSINESS</h1><p>Busca rápida de imóveis</p><p>Stefany Caccavelli | CRECI 231767</p></div>""", unsafe_allow_html=True)
+st.link_button("Fale com a Steh pelo WhatsApp", "https://wa.me/5511914053733", use_container_width=True)
 st.subheader("Encontre seu próximo lar")
 st.write("Descreva o imóvel que procura. Ex.: casa com piscina até 900 mil, Shamballa ou chácara em Atibaia.")
 
@@ -347,13 +465,31 @@ try:
 except (OSError, ValueError, TypeError):
     dados,meta=[],{}
 
+# Após configurar o XML, usar a fonte oficial em vez de misturar com anúncios antigos.
+try:
+    xml_url=str(st.secrets.get('IMOBI_XML_URL','')).strip()
+except Exception:
+    xml_url=''
+if xml_url:
+    try:
+        dados,meta=consultar_xml(xml_url)
+    except Exception:
+        # Não divulgar a URL privada, nem apresentar dados antigos como atualizados.
+        dados,meta=[],{}
+        st.warning('Catálogo oficial temporariamente indisponível. Consulte a corretora.')
+
 with st.form('pesquisa'):
     pedido=st.text_area('Qual imóvel você procura?',placeholder='Casa térrea no Centro com 3 quartos...',height=120,max_chars=1200)
     buscar=st.form_submit_button('Buscar imóveis',use_container_width=True)
 
+if buscar:
+    st.session_state['pedido_ativo']=pedido
+    st.session_state['pagina_exatos']=1
+    st.session_state['pagina_parecidos']=1
 if not dados:
-    st.info('O catálogo ainda não foi publicado. Consulte os imóveis no site oficial ou fale com a corretora.')
-elif buscar:
+    st.info('Nenhum anúncio disponível nesta consulta. Consulte os imóveis no site oficial ou fale com a corretora.')
+elif 'pedido_ativo' in st.session_state:
+    pedido=st.session_state['pedido_ativo']
     if not pedido.strip():
         st.warning('Digite uma descrição do imóvel.')
     else:
@@ -370,9 +506,18 @@ elif buscar:
             resultados.sort(key=lambda r:(len(r[1]),r[0]['preco'] if r[0]['preco'] is not None else float('inf')))
             exatos=[r for r in resultados if not r[1]]
             parecidos=[r for r in resultados if r[1]]
-            def exibir(itens):
-                for p,falta in itens[:30]:
+            def exibir(itens, chave):
+                por_pagina=6
+                total_paginas=max(1,(len(itens)+por_pagina-1)//por_pagina)
+                pagina=st.number_input('Página de resultados',min_value=1,max_value=total_paginas,value=1,step=1,key='pagina_'+chave) if total_paginas>1 else 1
+                for p,falta in itens[(pagina-1)*por_pagina:pagina*por_pagina]:
                     with st.container(border=True):
+                        foto=foto_segura(p.get('foto',''))
+                        # Na fase provisória, carregar fotos públicas sob demanda, evitando atrasar a pesquisa.
+                        if not foto and not xml_url and st.session_state.get('mostrar_fotos',False):
+                            foto=foto_publica(p['url'])
+                        if foto: st.image(foto,use_container_width=True)
+                        else: st.caption('Foto disponível no anúncio completo.')
                         st.write(p['titulo'])
                         st.subheader(moeda(p['preco']))
                         st.write(f"Ref. {p['ref']} • {p['bairro']}")
@@ -382,18 +527,19 @@ elif buscar:
                         st.link_button('Ver anúncio completo',p['url'],use_container_width=True)
                         mensagem='Olá, Steh! Tenho interesse no imóvel ref. '+p['ref']+'. '+p['url']
                         st.link_button('Consultar pelo WhatsApp','https://wa.me/5511914053733?text='+quote(mensagem),use_container_width=True)
-                if len(itens)>30: st.caption('Exibindo os primeiros 30 resultados. Refine a pesquisa para encontrar outras opções.')
+                st.caption(f'Página {pagina} de {total_paginas}')
+            if not xml_url: st.checkbox('Carregar fotos públicas nesta pesquisa', key='mostrar_fotos', help='Pode demorar na primeira consulta. Fotos serão automáticas quando o XML estiver conectado.')
             st.subheader(f'Imóveis compatíveis ({len(exatos)})')
-            if exatos: exibir(exatos)
+            if exatos: exibir(exatos,'exatos')
             else: st.info('Nenhuma correspondência completa entre os critérios reconhecidos.')
             if parecidos:
-                with st.expander(f'Imóveis semelhantes / a confirmar ({len(parecidos)})'):
-                    exibir(parecidos)
+                if st.checkbox(f'Exibir imóveis semelhantes / a confirmar ({len(parecidos)})',key='ver_parecidos'):
+                    exibir(parecidos,'parecidos')
             if exatos:
-                selecao='\n\n'.join(f"Ref. {p['ref']} | {moeda(p['preco'])}\n{p['url']}" for p,_ in exatos[:30])
+                selecao='\n\n'.join(f"Ref. {p['ref']} | {moeda(p['preco'])}\n{p['url']}" for p,_ in exatos)
                 st.text_area('Links para copiar e compartilhar',selecao,height=150)
 if dados:
-    st.caption(f"Catálogo: {len(dados)} imóveis • Atualização: {meta.get('data','não informada')}. "+('Importação parcial. ' if meta.get('parcial') else '')+'Valores e disponibilidade sujeitos a confirmação.')
+    st.caption(f"Catálogo: {len(dados)} imóveis • Atualização: {meta.get('data','não informada')}. "+('Importação parcial. ' if meta.get('parcial') else '')+('Fonte oficial XML • Consulta: '+meta.get('consulta','')+'. ' if xml_url else 'Cópia local, sem sincronização automática. ')+'Valores e disponibilidade sujeitos a confirmação.')
 st.divider()
 st.write('Precisa de ajuda personalizada?')
 st.link_button('WhatsApp • (11) 91405-3733','https://wa.me/5511914053733',use_container_width=True)
